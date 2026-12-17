@@ -127,6 +127,58 @@ test('makes the temp folder in $TMPDIR', async ($, on) => {
   expect(commands).toContainEqual(['mktemp', '-d', '/var/folders/ab/T/claude-inline-images.XXXXXX'])
 })
 
+// A 1x1 transparent PNG.
+const PNG_BYTES = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
+
+const drawnInHerdr = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], env: Record<string, string>, pixels = 400) => {
+  const commands: string[][] = []
+  mock.env(on, { TERM_PROGRAM: 'ghostty', HC_TERMINAL_ID: 't1', ...env })
+  on('ui.render', () => ({ type: 'engine', ref: 0 }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: 0, isLink: false, realPath: '/x/cat.png' } }))
+  on('fs.read', (_$, e) =>
+    ({ value: { base64: /\.bmp$/.test(e.path) ? bmp(2, 3, [[0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]]) : PNG_BYTES } }),
+  )
+  on('process.run', (_$, e) => {
+    commands.push([...e.argv])
+    const size = { ...SIPS, stdout: `/x/cat.png\n  pixelWidth: ${pixels}\n  pixelHeight: ${pixels}\n` }
+
+    return { value: e.argv[0] === 'mktemp' ? MKTEMP : e.argv.includes('-g') ? size : SIPS }
+  })
+
+  const ran = await $.tool.call({ tool: TOOL, path: 'cat.png', columns: 2 })
+  const ui = await $.ui.mount({
+    plugin: 'inline-images',
+    surface: 'terminal',
+    component: 'ToolResult',
+    props: { tool_use_id: 't1', tool: TOOL, output: ran.result, isErrored: false },
+    viewport: { columns: 120, rows: 40 },
+  })
+
+  return { commands, image: await ui.find({ type: 'Image' }), raster: await ui.find({ type: 'Raster' }) }
+}
+
+test('sends Herdr the PNG bytes inline, as it refuses kitty images sent as a file', async ($, on) => {
+  const { commands, image } = await drawnInHerdr($, on, { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' })
+
+  expect(image?.props.source).toEqual({ png: PNG_BYTES })
+  expect(commands.some(argv => argv.includes('-Z'))).toBe(false)
+})
+
+test('scales a picture over 2048 pixels down before sending its bytes to Herdr', async ($, on) => {
+  const { commands, image } = await drawnInHerdr($, on, { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1' }, 6016)
+  const fit = commands.find(argv => argv.includes('-Z'))
+
+  expect(image?.props.source).toEqual({ png: PNG_BYTES })
+  expect(fit).toEqual(['sips', '-s', 'format', 'png', '-Z', '2048', '/x/cat.png', '--out', expect.stringMatching(COPY)])
+})
+
+test('draws half blocks in Herdr without the flag', async ($, on) => {
+  const { image, raster } = await drawnInHerdr($, on, {})
+
+  expect(image).toBeUndefined()
+  expect(raster).toBeDefined()
+})
+
 const HALF_BLOCK_CASES: [string, Record<string, string>, number][] = [
   ['without the flag', {}, 1],
   ['inside tmux', { CLAUDE_CODE_FORCE_TERMINAL_IMAGES: '1', TMUX: '/tmp/tmux-501/default,1,0' }, 1],

@@ -7,6 +7,9 @@ const TOOL = 'show_image'
 const FULL_NAME = 'mcp__inline-images__show_image'
 // Orca reads kitty image files only from the project or the system temp folder, and only up to 2 MiB.
 const ORCA_MAX_BYTES = 2 * 1024 * 1024
+// Herdr refuses kitty images sent as a file (EINVAL: unsupported medium) but draws PNG bytes sent inline, so a large
+// picture is scaled down before its bytes go into the terminal stream.
+const HERDR_MAX_PIXELS = 2048
 const PASTED_COLUMNS = 40
 const READ_COLUMNS = 60
 // A terminal cell is about twice as tall as it is wide.
@@ -22,6 +25,7 @@ type Converter = {
   size: (file: string) => string[]
   png: (file: string, out: string) => string[]
   bmp: (file: string, out: string, columns: number, rows: number) => string[]
+  fit: (file: string, out: string, pixels: number) => string[]
 }
 
 const imageMagick = (binary: string): Converter => ({
@@ -31,6 +35,7 @@ const imageMagick = (binary: string): Converter => ({
   bmp: (file, out, columns, rows) => [
     binary, `${file}[0]`, '-resize', `${columns}x${rows}!`, '-type', 'TrueColorAlpha', '-define', 'bmp:format=bmp4', `bmp:${out}`,
   ],
+  fit: (file, out, pixels) => [binary, `${file}[0]`, '-resize', `${pixels}x${pixels}>`, `png:${out}`],
 })
 
 const CONVERTERS: Converter[] = [
@@ -39,6 +44,7 @@ const CONVERTERS: Converter[] = [
     size: file => ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', file],
     png: (file, out) => ['sips', '-s', 'format', 'png', file, '--out', out],
     bmp: (file, out, columns, rows) => ['sips', '-s', 'format', 'bmp', '-z', String(rows), String(columns), file, '--out', out],
+    fit: (file, out, pixels) => ['sips', '-s', 'format', 'png', '-Z', String(pixels), file, '--out', out],
   },
   imageMagick('magick'),
   imageMagick('convert'),
@@ -48,6 +54,10 @@ const CONVERTERS: Converter[] = [
     png: (file, out) => ['ffmpeg', '-y', '-v', 'error', '-i', file, '-frames:v', '1', out],
     bmp: (file, out, columns, rows) => [
       'ffmpeg', '-y', '-v', 'error', '-i', file, '-frames:v', '1', '-vf', `scale=${columns}:${rows}`, '-pix_fmt', 'bgra', out,
+    ],
+    fit: (file, out, pixels) => [
+      'ffmpeg', '-y', '-v', 'error', '-i', file, '-frames:v', '1', '-vf',
+      `scale=${pixels}:${pixels}:force_original_aspect_ratio=decrease`, out,
     ],
   },
 ]
@@ -99,6 +109,12 @@ const drawsKittyInOrca = async ($: EngineInterface) =>
   (await $.env.get('ORCA_IMAGE_PROTOCOL')) === 'kitty' &&
   (await $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES')) === '1' &&
   (await $.env.get('TMUX')) === undefined
+
+// Herdr reports TERM_PROGRAM=ghostty, and Claude Code draws an Image there only with the flag.
+const inHerdr = async ($: EngineInterface) => (await $.env.get('HC_TERMINAL_ID')) !== undefined
+
+const drawsKittyInHerdr = async ($: EngineInterface) =>
+  (await $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES')) === '1' && (await $.env.get('TMUX')) === undefined
 
 const pixelSize = async ($: EngineInterface, using: Converter, file: string) => {
   const stdout = await run($, using.size(file)).catch(() => '')
@@ -192,6 +208,18 @@ const runFirst = async ($: EngineInterface, commands: string[][], file: string) 
 }
 
 const rasters = new Map<string, Promise<string>>()
+const inlinePngs = new Map<string, Promise<string>>()
+
+const inlinePng = async ($: EngineInterface, using: Converter, shown: Shown) => {
+  let file = shown.file
+
+  if (Math.max(shown.width, shown.height) > HERDR_MAX_PIXELS) {
+    file = await inTempDir($, '.png')
+    await run($, using.fit(shown.file, file, HERDR_MAX_PIXELS))
+  }
+
+  return (await $.fs.read(file, { as: 'bytes' })).base64
+}
 
 const describe = async ($: EngineInterface, using: Converter, path: string, columns: number): Promise<Shown> => {
   const file = await asPng($, using, path)
@@ -235,10 +263,12 @@ const picture = async (
     return withButtons()
   }
 
+  const isHerdr = await inHerdr($)
   const isKitty =
-    (await $.env.get('TERM_PROGRAM')) === 'ghostty' ||
+    !isHerdr &&
+    ((await $.env.get('TERM_PROGRAM')) === 'ghostty' ||
     (await $.env.get('TERM')) === 'xterm-kitty' ||
-    ((await drawsKittyInOrca($)) && ((await $.fs.stat(shown.file).catch(() => undefined))?.size ?? 0) <= ORCA_MAX_BYTES)
+    ((await drawsKittyInOrca($)) && ((await $.fs.stat(shown.file).catch(() => undefined))?.size ?? 0) <= ORCA_MAX_BYTES))
 
   if (isKitty) {
     return withButtons(<Image source={{ file: shown.file, format: 'png' }} {...box} alt={shown.file} />)
@@ -248,6 +278,13 @@ const picture = async (
 
   if (using === undefined) {
     return undefined
+  }
+
+  if (isHerdr && (await drawsKittyInHerdr($))) {
+    const png = inlinePngs.get(shown.file) ?? inlinePng($, using, shown)
+    inlinePngs.set(shown.file, png)
+
+    return withButtons(<Image source={{ png: await png }} {...box} alt={shown.file} />)
   }
 
   const cacheKey = `${shown.file}:${box.columns}x${box.rows}`
